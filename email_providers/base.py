@@ -25,9 +25,13 @@ class EmailProvider(ABC):
         """清理邮件（可选，子类可覆盖）"""
         pass
 
+    def _iter_recent_messages(self, messages):
+        """优先处理最新邮件"""
+        return reversed(messages or [])
+
     def find_verification_link(self, messages):
         """从邮件列表中查找 Tavily 验证链接"""
-        for msg in messages:
+        for msg in self._iter_recent_messages(messages):
             subject = (msg.get("subject") or "").lower()
             if "verify" not in subject and "tavily" not in subject:
                 continue
@@ -55,8 +59,42 @@ class EmailProvider(ABC):
 
         return None
 
-    def check_for_verification_email(self, address, max_wait=None, interval=None):
-        """轮询等待验证邮件，返回验证链接"""
+    def find_verification_code(self, messages):
+        """从邮件列表中查找 6 位验证码"""
+        patterns = [
+            r'your code is[^0-9]{0,20}([0-9]{6})',
+            r'following code[^0-9]{0,80}([0-9]{6})',
+            r'verify your identity[^0-9]{0,120}([0-9]{6})',
+            r'\b([0-9]{6})\b',
+        ]
+
+        for msg in self._iter_recent_messages(messages):
+            subject = msg.get("subject") or ""
+            html = msg.get("html") or ""
+            text = msg.get("text") or ""
+
+            combined = "\n".join([subject, text, html])
+            combined_lower = combined.lower()
+
+            # 限制到明显和验证相关的邮件，降低误提取无关数字的概率
+            if not any(keyword in combined_lower for keyword in [
+                "verify",
+                "identity",
+                "code",
+                "tavily",
+                "auth0",
+            ]):
+                continue
+
+            for pattern in patterns:
+                match = re.search(pattern, combined, re.IGNORECASE | re.DOTALL)
+                if match:
+                    return match.group(1)
+
+        return None
+
+    def _poll_messages(self, address, extractor, found_label, missing_label, max_wait=None, interval=None):
+        """轮询邮件并执行提取逻辑"""
         if interval is None:
             interval = EMAIL_CHECK_INTERVAL
         if max_wait is None:
@@ -72,12 +110,11 @@ class EmailProvider(ABC):
             messages = self.get_messages(address)
             if messages:
                 print(f"📋 找到 {len(messages)} 封邮件")
-                link = self.find_verification_link(messages)
-                if link:
-                    print(f"✅ 找到验证链接: {link}")
-                    return link
-                else:
-                    print("⚠️ 邮件中未找到验证链接")
+                result = extractor(messages)
+                if result:
+                    print(f"✅ 找到{found_label}: {result}")
+                    return result
+                print(missing_label)
             else:
                 print("📭 暂无邮件")
 
@@ -85,5 +122,34 @@ class EmailProvider(ABC):
                 print(f"⏳ 等待 {interval} 秒后重试...")
                 time.sleep(interval)
 
+        return None
+
+    def check_for_verification_email(self, address, max_wait=None, interval=None):
+        """轮询等待验证邮件，返回验证链接"""
+        link = self._poll_messages(
+            address,
+            self.find_verification_link,
+            "验证链接",
+            "⚠️ 邮件中未找到验证链接",
+            max_wait=max_wait,
+            interval=interval,
+        )
+        if link:
+            return link
         print("❌ 超时，未找到验证邮件")
+        return None
+
+    def check_for_verification_code(self, address, max_wait=None, interval=None):
+        """轮询等待验证邮件，返回 6 位验证码"""
+        code = self._poll_messages(
+            address,
+            self.find_verification_code,
+            "验证码",
+            "⚠️ 邮件中未找到 6 位验证码",
+            max_wait=max_wait,
+            interval=interval,
+        )
+        if code:
+            return code
+        print("❌ 超时，未找到邮箱验证码")
         return None

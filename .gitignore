@@ -46,8 +46,12 @@ Thumbs.db
 
 # Project specific
 config.py
+config.local.py
 .env
+.env.*
+!.env.example
 api_keys.md
+api_keys*.md
 *.png
 *.jpg
 *.jpeg
@@ -63,3 +67,5 @@ playwright/.cache/
 # Proxy
 proxy/data/
 proxy/.env
+proxy/.env*
+!proxy/.env.example

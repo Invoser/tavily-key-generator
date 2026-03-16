@@ -21,6 +21,7 @@ class IntelligentTavilyAutomation:
         self.debug = True
         self.email_prefix = None  # 动态邮箱前缀
         self.headless_mode = None  # 记住headless设置
+        self.registration_step = None  # 记录当前注册流转到的步骤
         self.provider = create_email_provider(EMAIL_PROVIDER)
         
         # 基于深层分析的智能选择器配置
@@ -48,6 +49,7 @@ class IntelligentTavilyAutomation:
             },
             'continue_button': {
                 'primary': [
+                    'button[data-action-button-primary="true"]',  # Auth0 可见主按钮
                     'button[name="action"][type="submit"]',  # 最稳定：精确属性组合
                     'button[type="submit"]:has-text("Continue")',  # 稳定：类型+文本
                 ],
@@ -69,12 +71,24 @@ class IntelligentTavilyAutomation:
             },
             'submit_button': {
                 'primary': [
+                    'button[data-action-button-primary="true"]',
                     'button[name="action"][type="submit"]',  # 复用continue按钮逻辑
                     'button[type="submit"]:has-text("Continue")',
                 ],
                 'fallback': [
                     'button[type="submit"]',
                     'input[type="submit"]',
+                ]
+            },
+            'email_code_input': {
+                'primary': [
+                    'input#code',
+                    'input[name="code"]',
+                    'input[inputmode="numeric"]',
+                ],
+                'fallback': [
+                    'label:has-text("6-digit code") + div input',
+                    'input[id*="code"]',
                 ]
             }
         }
@@ -191,7 +205,7 @@ class IntelligentTavilyAutomation:
                     element.wait_for_element_state('stable', timeout=5000)
                     
                     # 点击元素
-                    element.click()
+                    element.click(force=True)
                     self.log(f"✅ 成功点击 {element_name}")
 
                     # 增加1秒延迟确保操作稳定
@@ -308,20 +322,79 @@ class IntelligentTavilyAutomation:
             if not self.smart_fill('email_input', self.email):
                 return False
 
+            self.log("⏳ 等待可能的 Turnstile 加载并处理...")
             # 先解决 Turnstile，再点 Continue
             if not self.solve_turnstile_if_present():
-                self.log("⚠️ Turnstile 解决失败，尝试继续...")
+                self.log("⚠️ 自动 Turnstile 解决未完成或无响应，尝试点击继续...")
+            
+            time.sleep(2)
 
-            # 智能点击继续按钮
+            # 智能点击继续按钮并在此时等待进入密码环节或者确认成功
             if not self.smart_click('continue_button'):
+                self.log("⚠️ 点击继续按钮遭遇困难")
                 return False
 
-            self.log("✅ 注册表单填写完成")
-            return True
+            self.log("⏳ 正在确认注册进入哪一种下一步...")
+            next_step = self.wait_for_registration_next_step(timeout=20000)
+            if next_step == "password":
+                self.registration_step = "password"
+                self.log("✅ 注册表单(第一步)填写完成，进入密码步骤")
+                return True
+
+            if next_step == "email_code":
+                self.registration_step = "email_code"
+                self.log("✅ 注册表单(第一步)填写完成，进入邮箱验证码步骤")
+                return True
+
+            self.log(f"❌ Continue 后未进入密码页或邮箱验证码页，当前 URL: {self.page.url}")
+            return False
 
         except Exception as e:
             self.log(f"❌ 填写注册表单失败: {e}")
             return False
+
+    def is_email_code_challenge(self):
+        """判断当前是否位于 Auth0 邮箱验证码页面"""
+        try:
+            current_url = self.page.url.lower()
+            if "email-identifier/challenge" in current_url:
+                return True
+
+            title = (self.page.title() or "").lower()
+            if "email code" in title or "verify your identity" in title:
+                return True
+
+            code_input = self.page.locator('input#code, input[name="code"], input[inputmode="numeric"]')
+            if code_input.count() > 0:
+                try:
+                    return code_input.first.is_visible()
+                except:
+                    return True
+
+            body_text = (self.page.locator('body').inner_text() or "").lower()
+            return "6-digit code" in body_text and "verify your identity" in body_text
+        except Exception:
+            return False
+
+    def wait_for_registration_next_step(self, timeout=20000):
+        """等待注册流程进入密码页或邮箱验证码页"""
+        deadline = time.time() + timeout / 1000
+
+        while time.time() < deadline:
+            if self.is_email_code_challenge():
+                return "email_code"
+
+            password_input = self.page.locator('input#password, input[name="password"], input[type="password"]')
+            if password_input.count() > 0:
+                try:
+                    if password_input.first.is_visible():
+                        return "password"
+                except:
+                    return "password"
+
+            time.sleep(1)
+
+        return None
 
     def solve_turnstile_if_present(self):
         """检测并解决 Cloudflare Turnstile 验证"""
@@ -369,6 +442,11 @@ class IntelligentTavilyAutomation:
     def fill_password(self):
         """填写密码"""
         try:
+            if self.is_email_code_challenge():
+                self.registration_step = "email_code"
+                self.log("✅ 当前流程已进入邮箱验证码步骤，跳过密码填写")
+                return True
+
             self.log("🔐 正在填写密码...")
 
             # 先尝试直接找密码框
@@ -399,6 +477,62 @@ class IntelligentTavilyAutomation:
 
         except Exception as e:
             self.log(f"❌ 填写密码失败: {e}")
+            return False
+
+    def submit_email_code_from_inbox(self):
+        """从邮箱获取 6 位验证码并在当前页面提交"""
+        try:
+            self.log("📧 当前为邮箱验证码流程，开始轮询 6 位验证码...")
+            code = self.provider.check_for_verification_code(self.email)
+            if not code:
+                self.log("❌ 未从邮箱中获取到 6 位验证码")
+                return False
+
+            self.log(f"✅ 收到邮箱验证码: {code}")
+
+            if not self.smart_fill('email_code_input', code):
+                return False
+
+            if not self.smart_click('submit_button'):
+                return False
+
+            self.log("⏳ 正在等待邮箱验证码提交结果...")
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                current_url = self.page.url.lower()
+                if "app.tavily.com" in current_url:
+                    self.log("✅ 邮箱验证码已通过，已回到 Tavily 应用")
+                    return True
+
+                if not self.is_email_code_challenge():
+                    self.log(f"✅ 邮箱验证码页面已结束，当前 URL: {self.page.url}")
+                    return True
+
+                time.sleep(1)
+
+            self.log(f"❌ 邮箱验证码提交后仍停留在挑战页，当前 URL: {self.page.url}")
+            return False
+
+        except Exception as e:
+            self.log(f"❌ 提交邮箱验证码失败: {e}")
+            return False
+
+    def is_password_step(self):
+        """判断当前是否位于设置/输入密码页面"""
+        try:
+            current_url = self.page.url.lower()
+            if "signup/password" in current_url or "login/password" in current_url:
+                return True
+
+            password_input = self.page.locator('input#password, input[name="password"], input[type="password"]')
+            if password_input.count() > 0:
+                try:
+                    return password_input.first.is_visible()
+                except:
+                    return True
+
+            return False
+        except Exception:
             return False
 
     def run_registration(self):
@@ -455,28 +589,43 @@ class IntelligentTavilyAutomation:
     def handle_email_verification_and_login(self):
         """处理邮件验证和登录，返回API key"""
         try:
-            self.log("📧 通过邮箱后端查询验证邮件...")
+            if self.is_email_code_challenge() or self.registration_step == "email_code":
+                self.log("📧 检测到 Auth0 邮箱验证码流程...")
+                if not self.submit_email_code_from_inbox():
+                    raise Exception("邮箱验证码验证失败")
+                time.sleep(3)
+            else:
+                self.log("📧 通过邮箱后端查询验证邮件...")
 
-            # 通过 provider 轮询验证邮件
-            verification_link = self.provider.check_for_verification_email(self.email)
+                # 通过 provider 轮询验证邮件
+                verification_link = self.provider.check_for_verification_email(self.email)
 
-            if not verification_link:
-                raise Exception("未找到验证邮件")
+                if not verification_link:
+                    raise Exception("未找到验证邮件")
 
-            self.log(f"✅ 找到验证链接: {verification_link}")
+                self.log(f"✅ 找到验证链接: {verification_link}")
 
-            # 在当前浏览器中访问验证链接
-            self.log("🔗 在浏览器中访问验证链接...")
-            self.page.goto(verification_link, wait_until='domcontentloaded', timeout=60000)
-            try:
-                self.page.wait_for_load_state('networkidle', timeout=15000)
-            except:
-                pass
-            time.sleep(3)
+                # 在当前浏览器中访问验证链接
+                self.log("🔗 在浏览器中访问验证链接...")
+                self.page.goto(verification_link, wait_until='domcontentloaded', timeout=60000)
+                try:
+                    self.page.wait_for_load_state('networkidle', timeout=15000)
+                except:
+                    pass
+                time.sleep(3)
 
             # 检查是否需要登录
             current_url = self.page.url
             page_content = self.page.content().lower()
+
+            if self.is_password_step():
+                self.log("🔐 当前页面要求设置/输入密码...")
+                self.registration_step = "password"
+                if not self.fill_password():
+                    raise Exception("密码步骤失败")
+                time.sleep(3)
+                current_url = self.page.url
+                page_content = self.page.content().lower()
 
             if "login" in current_url.lower() or "sign in" in page_content:
                 self.log("🔑 需要登录 Tavily 账户...")
